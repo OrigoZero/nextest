@@ -3,7 +3,7 @@
 
 use crate::{
     errors::{ChildFdError, ErrorList},
-    test_command::{create_pipe, spawn_piped, spawn_process},
+    test_command::{CaptureSpawn, spawn_piped, spawn_process},
     test_output::{CaptureStrategy, ChildExecutionOutput, ChildOutput, ChildSplitOutput},
 };
 use bytes::BytesMut;
@@ -74,9 +74,10 @@ pub(super) fn spawn(
             (child, ChildFds::new_split(Some(stdout), Some(stderr)))
         }
         CaptureStrategy::Combined => {
-            let (rx, tx) = create_pipe()?;
+            let spawn = CaptureSpawn::begin();
+            let (rx, tx) = spawn.create_pipe()?;
             cmd.stdout(tx.try_clone()?).stderr(tx);
-            let child = spawn_process(cmd)?;
+            let child = spawn.spawn(cmd)?;
             let combined = os::pipe_reader_to_file(rx).into();
             (child, ChildFds::new_combined(combined))
         }
@@ -405,6 +406,89 @@ mod tests {
             }
             runtime.block_on(lingering.kill_all());
         }
+    }
+
+    // A child whose own clone waits this long before `exec`, so the write
+    // ends of its capture pipes stay open in this process for that long.
+    const CHILD_EXEC_DELAY: Duration = Duration::from_millis(1000);
+    // When the sibling's spawn starts: inside the child's spawn above.
+    const SIBLING_START: Duration = Duration::from_millis(200);
+    // How long the sibling's clone waits before `exec`: the copy of the
+    // child's capture it would hold lives this long.
+    const SIBLING_EXEC_DELAY: Duration = Duration::from_millis(5000);
+    // How soon after its spawn returns the child's capture closes: the child
+    // has exited by then, and only a copy held elsewhere keeps it open.
+    const CAPTURE_CLOSE_BOUND: Duration = Duration::from_millis(2000);
+
+    /// A sibling cloned while a child's capture pipes are open in this
+    /// process, and slow to reach `exec` (as a clone on a loaded host is),
+    /// holds no copy of them: the child's capture closes when the child
+    /// exits, and the child is not reported as having leaked handles.
+    #[test_case(CaptureStrategy::Split; "split")]
+    #[test_case(CaptureStrategy::Combined; "combined")]
+    fn a_sibling_slow_to_exec_holds_no_copy_of_a_capture_pipe(strategy: CaptureStrategy) {
+        let runtime = tokio::runtime::Runtime::new().expect("Tokio runtime starts");
+
+        let (closed_in, sibling) = thread::scope(|scope| {
+            let child = scope.spawn(|| {
+                let _guard = runtime.enter();
+                let Child { mut child, child_fds } = spawn(
+                    exec_after(CHILD_EXEC_DELAY, &format!("echo {CAPTURE_MARKER}")),
+                    strategy,
+                    false,
+                )
+                .expect("child starts");
+                let spawned = std::time::Instant::now();
+                let closed = runtime.block_on(async {
+                    let mut accumulator = ChildAccumulator::new(child_fds);
+                    tokio::time::timeout(CAPTURE_CLOSE_BOUND, async {
+                        while !accumulator.fds.is_done() {
+                            accumulator.fill_buf().await;
+                        }
+                    })
+                    .await
+                    .is_ok()
+                });
+                let closed_in = spawned.elapsed();
+                runtime
+                    .block_on(child.wait())
+                    .expect("child is waited for");
+                closed.then_some(closed_in)
+            });
+            thread::sleep(SIBLING_START);
+            let sibling = scope.spawn(|| {
+                let _guard = runtime.enter();
+                spawn(exec_after(SIBLING_EXEC_DELAY, "exit 0"), strategy, false)
+            });
+            (
+                child.join().expect("child thread does not panic"),
+                sibling.join().expect("sibling thread does not panic"),
+            )
+        });
+
+        let Child { mut child, .. } = sibling.expect("sibling starts");
+        runtime.block_on(child.wait()).expect("sibling is waited for");
+        assert!(
+            closed_in.is_some(),
+            "the child exited, but its capture was still open {CAPTURE_CLOSE_BOUND:?} after its \
+             spawn returned: a sibling cloned during that spawn holds a copy of it"
+        );
+    }
+
+    /// `/bin/sh -c <script>`, whose clone waits `delay` before `exec`.
+    fn exec_after(delay: Duration, script: &str) -> Command {
+        use std::os::unix::process::CommandExt;
+
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(script);
+        // SAFETY: the closure only sleeps, which is async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                thread::sleep(delay);
+                Ok(())
+            });
+        }
+        command
     }
 
     #[derive(Clone, Copy)]
