@@ -24,6 +24,9 @@ use std::{
 };
 use tracing::warn;
 
+#[cfg(unix)]
+use std::sync::RwLockWriteGuard;
+
 mod imp;
 use imp::attach_capture_readers;
 #[cfg(test)]
@@ -48,13 +51,61 @@ const SPAWN_INHERITS_PIPES: bool = cfg!(all(
     ))
 ));
 
-/// Without atomic CLOEXEC, a concurrent spawn can inherit a pipe before CLOEXEC
-/// is set, and a test that inherits a capture pipe shows up as leaky
-/// (rust-lang/rust#95584).
+/// Orders spawns against the capture pipes this process holds.
 ///
-/// Pipe creation and fork/exec spawns take the write lock, since fork/exec
-/// creates its own pipe. `posix_spawn` spawns take the read lock.
+/// A capture pipe's write end is open in this process from the moment the
+/// pipe is created until the spawn that hands it to its child returns. Any
+/// process cloned from this one in that interval holds a copy of it until
+/// that process calls `exec`: atomic CLOEXEC closes the copy at `exec`, not
+/// at the clone. A clone that is slow to reach `exec` (a loaded host, memory
+/// reclaim, a fork/exec fallback) therefore keeps a sibling's capture open
+/// after the sibling exits, and the sibling is reported as having leaked
+/// handles.
+///
+/// So on Unix a spawn that hands capture pipes to its child holds the write
+/// lock from creating those pipes until its spawn returns
+/// ([`CaptureSpawn`]), and no other spawn clones while it does. Every other
+/// spawn takes the read lock, or the write lock on platforms without atomic
+/// CLOEXEC when std may fall back to fork/exec, which creates a pipe of its
+/// own (rust-lang/rust#95584). Windows std serializes `CreateProcess` and
+/// takes no lock here.
 static PROCESS_SPAWN_LOCK: RwLock<()> = RwLock::new(());
+
+/// A spawn that hands capture pipes to its child: the spawn lock held
+/// exclusively from the creation of the child's pipes until its spawn
+/// returns and this process's copies of the write ends are closed.
+pub(crate) struct CaptureSpawn {
+    // This lock protects no data, so a panic leaves no state to repair.
+    #[cfg(unix)]
+    _guard: RwLockWriteGuard<'static, ()>,
+}
+
+impl CaptureSpawn {
+    /// Waits for every spawn in progress to return and holds off new ones.
+    pub(crate) fn begin() -> Self {
+        Self {
+            #[cfg(unix)]
+            _guard: PROCESS_SPAWN_LOCK
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    /// Use std's pipes for atomic CLOEXEC on illumos (missing in mio-pipe
+    /// 0.1.1) and anonymous pipes on Windows, which Tokio does not provide.
+    pub(crate) fn create_pipe(&self) -> std::io::Result<(PipeReader, PipeWriter)> {
+        std::io::pipe()
+    }
+
+    /// Spawns `cmd`, which holds the write ends of the pipes this spawn
+    /// created, and releases the lock once `cmd` and those write ends are
+    /// dropped.
+    pub(crate) fn spawn(self, cmd: std::process::Command) -> std::io::Result<tokio::process::Child> {
+        let child = tokio::process::Command::from(cmd).spawn();
+        drop(self);
+        child
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct LocalExecuteContext<'a> {
@@ -241,22 +292,12 @@ impl TestCommand {
     }
 }
 
-/// Use std's pipes for atomic CLOEXEC on illumos (missing in mio-pipe 0.1.1)
-/// and anonymous pipes on Windows, which Tokio does not provide.
-fn create_pipe() -> std::io::Result<(PipeReader, PipeWriter)> {
-    // This lock protects no data, so a panic leaves no state to repair.
-    let _guard = SPAWN_INHERITS_PIPES.then(|| {
-        PROCESS_SPAWN_LOCK
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-    });
-    std::io::pipe()
-}
-
-/// Capture pipes must come from `create_pipe`, not `Stdio::piped()`.
+/// Spawns a child this process hands no capture pipe to.
 ///
-/// Only Apple with an absolute program is known to use `posix_spawn`.
-fn spawn_process(cmd: std::process::Command) -> std::io::Result<tokio::process::Child> {
+/// Capture pipes must come from a [`CaptureSpawn`], not `Stdio::piped()`.
+/// Only Apple with an absolute program is known to use `posix_spawn` among
+/// the platforms without atomic CLOEXEC.
+pub(crate) fn spawn_process(cmd: std::process::Command) -> std::io::Result<tokio::process::Child> {
     let exclusive = SPAWN_INHERITS_PIPES
         && (!cfg!(target_vendor = "apple") || !Path::new(cmd.get_program()).is_absolute());
     let _write_guard = exclusive.then(|| {
@@ -264,7 +305,7 @@ fn spawn_process(cmd: std::process::Command) -> std::io::Result<tokio::process::
             .write()
             .unwrap_or_else(PoisonError::into_inner)
     });
-    let _read_guard = (SPAWN_INHERITS_PIPES && !exclusive).then(|| {
+    let _read_guard = (cfg!(unix) && !exclusive).then(|| {
         PROCESS_SPAWN_LOCK
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -277,22 +318,26 @@ pub(crate) fn spawn_piped(
     capture_stdout: bool,
     capture_stderr: bool,
 ) -> std::io::Result<tokio::process::Child> {
+    if !capture_stdout && !capture_stderr {
+        return spawn_process(cmd);
+    }
+    let spawn = CaptureSpawn::begin();
     let stdout_rx = if capture_stdout {
-        let (rx, tx) = create_pipe()?;
+        let (rx, tx) = spawn.create_pipe()?;
         cmd.stdout(tx);
         Some(rx)
     } else {
         None
     };
     let stderr_rx = if capture_stderr {
-        let (rx, tx) = create_pipe()?;
+        let (rx, tx) = spawn.create_pipe()?;
         cmd.stderr(tx);
         Some(rx)
     } else {
         None
     };
 
-    let mut child = spawn_process(cmd)?;
+    let mut child = spawn.spawn(cmd)?;
     if let Err(error) = attach_capture_readers(&mut child, stdout_rx, stderr_rx) {
         // The caller cannot supervise a child it never receives.
         _ = child.start_kill();
